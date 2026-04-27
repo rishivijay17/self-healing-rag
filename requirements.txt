@@ -1,0 +1,7 @@
+streamlit==1.32.0
+google-genai
+scikit-learn
+langchain-text-splitters
+pdfplumber
+python-dotenv
+numpy
