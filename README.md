@@ -4,6 +4,10 @@ A PDF question-answering app I built to experiment with making RAG pipelines mor
 The idea was simple: instead of returning a bad answer silently, the system notices when
 retrieval or the answer is poor, and tries again with a refined approach.
 
+![Main](screenshots/main.png)
+
+![Healing Log](screenshots/healing.png)
+
 ---
 
 ## What it does
