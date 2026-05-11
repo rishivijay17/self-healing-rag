@@ -1,8 +1,5 @@
 @echo off
-title Rishi's Self-Healing RAG
-echo.
-echo  Starting Rishi's Self-Healing RAG...
-echo.
-start "" streamlit run app.py
-timeout /t 3 /nobreak >nul
+echo Starting Rishi's Self-Healing RAG...
+start "" streamlit run app.py --server.headless true
+timeout /t 4 /nobreak > nul
 start "" http://localhost:8501
