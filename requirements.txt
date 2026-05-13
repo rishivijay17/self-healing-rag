@@ -5,3 +5,4 @@ langchain-text-splitters
 pdfplumber
 python-dotenv
 numpy
+rank-bm25

@@ -9,6 +9,7 @@ from google import genai
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
 from langchain_text_splitters import RecursiveCharacterTextSplitter
+from rank_bm25 import BM25Okapi
 
 load_dotenv()
 
@@ -33,6 +34,9 @@ SUGGESTED_QUESTIONS = [
     "Summarize the key points",
     "What are the main conclusions?",
 ]
+
+STRATEGY_NAMES  = ["TF-IDF", "BM25", "Keyword Match"]
+STRATEGY_COLORS = ["#8B84FF", "#00D4AA", "#FFD93D"]
 
 # ── CSS ───────────────────────────────────────────────────────────────────────
 DARK_CSS = """
@@ -182,6 +186,9 @@ hr { border-color: #1E1E2E !important; }
 }
 
 .msg-bubble { animation: msgIn 0.2s ease forwards; }
+
+details > summary { user-select: none; outline: none; }
+details > summary::-webkit-details-marker { display: none; }
 </style>
 """
 
@@ -218,10 +225,14 @@ def chunk_text(text: str) -> list[str]:
 def build_vector_store(chunks: list[str]) -> dict:
     vec = TfidfVectorizer(stop_words="english")
     mat = vec.fit_transform(chunks)
-    return {"vectorizer": vec, "matrix": mat, "chunks": chunks}
+    tokenized = [c.lower().split() for c in chunks]
+    bm25 = BM25Okapi(tokenized)
+    return {"vectorizer": vec, "matrix": mat, "chunks": chunks, "bm25": bm25}
 
 
-def retrieve(store: dict, query: str, n: int) -> tuple[list[str], list[float]]:
+# ── Retrieval strategies ──────────────────────────────────────────────────────
+
+def retrieve_tfidf(store: dict, query: str, n: int) -> tuple[list[str], list[float]]:
     chunks = store["chunks"]
     n = min(n, len(chunks))
     if n == 0:
@@ -230,6 +241,58 @@ def retrieve(store: dict, query: str, n: int) -> tuple[list[str], list[float]]:
     sims  = cosine_similarity(q_vec, store["matrix"])[0]
     idx   = np.argsort(sims)[::-1][:n]
     return [chunks[i] for i in idx], [float(sims[i]) for i in idx]
+
+
+def retrieve_bm25(store: dict, query: str, n: int) -> tuple[list[str], list[float]]:
+    chunks = store["chunks"]
+    n = min(n, len(chunks))
+    if n == 0:
+        return [], []
+    raw_scores = store["bm25"].get_scores(query.lower().split())
+    idx        = np.argsort(raw_scores)[::-1][:n]
+    top_scores = [float(raw_scores[i]) for i in idx]
+    max_s      = max(top_scores) if top_scores and max(top_scores) > 0 else 1.0
+    return [chunks[i] for i in idx], [s / max_s for s in top_scores]
+
+
+def retrieve_keyword(store: dict, query: str, n: int) -> tuple[list[str], list[float]]:
+    chunks = store["chunks"]
+    n = min(n, len(chunks))
+    if n == 0:
+        return [], []
+    stop  = {"the", "a", "an", "is", "are", "was", "were", "in", "on", "at",
+             "to", "of", "for", "with", "and", "or", "but", "it", "this", "that"}
+    words = {w for w in query.lower().split() if w not in stop and len(w) > 2}
+    if not words:
+        words = set(query.lower().split())
+    scores = np.array([
+        sum(1 for w in words if w in chunk.lower()) / len(words)
+        for chunk in chunks
+    ])
+    idx = np.argsort(scores)[::-1][:n]
+    return [chunks[i] for i in idx], [float(scores[i]) for i in idx]
+
+
+RETRIEVE_FNS = [retrieve_tfidf, retrieve_bm25, retrieve_keyword]
+
+
+# ── Confidence metrics ────────────────────────────────────────────────────────
+
+def compute_scores(store: dict, query: str, chunks: list[str]) -> tuple[float, float]:
+    """Returns (alignment_score, overlap_score) using TF-IDF as the common metric."""
+    if not chunks:
+        return 0.0, 0.0
+    sample = chunks[:min(5, len(chunks))]
+    q_vec  = store["vectorizer"].transform([query])
+    c_vecs = store["vectorizer"].transform(sample)
+    align  = float(np.mean(cosine_similarity(q_vec, c_vecs)[0]))
+    if len(sample) < 2:
+        return align, 1.0
+    pw    = cosine_similarity(c_vecs)
+    n     = len(sample)
+    total = sum(pw[i][j] for i in range(n) for j in range(i + 1, n))
+    count = n * (n - 1) / 2
+    return align, float(total / count) if count > 0 else 0.0
 
 
 def relevance_ok(sims: list[float]) -> tuple[bool, float]:
@@ -254,80 +317,147 @@ def ask_gemini(client: genai.Client, question: str, chunks: list[str]) -> str:
     return client.models.generate_content(model=GEMINI_MODEL, contents=prompt).text.strip()
 
 
+def make_log(entries: list):
+    def _log(level: str, message: str, n_results: int = 0, score=None,
+             strategy: str = None, query: str = None,
+             alignment: float = None, overlap: float = None):
+        entries.append({
+            "level": level, "message": message,
+            "n_results": n_results, "score": score,
+            "strategy": strategy, "query": query,
+            "alignment": alignment, "overlap": overlap,
+        })
+    return _log
+
+
 def run_pipeline(
     store: dict,
     gem: genai.Client,
     question: str,
     log,
-) -> tuple[str, list[str], float, int]:
-    answer, sources, final_score, final_attempt = "", [], 0.0, 1
+) -> tuple[str, list[str], float, int, str, float, float]:
+    answer         = ""
+    sources: list  = []
+    final_score    = 0.0
+    final_attempt  = 1
+    final_strategy = STRATEGY_NAMES[0]
+    final_align    = 0.0
+    final_overlap  = 0.0
 
     for attempt in range(MAX_ATTEMPTS):
-        n, is_last = attempt + 1, attempt == MAX_ATTEMPTS - 1
+        n       = attempt + 1
+        is_last = attempt == MAX_ATTEMPTS - 1
+        strat   = STRATEGY_NAMES[attempt]
+        rfn     = RETRIEVE_FNS[attempt]
 
         if attempt == 0:
             query, n_results = question, 5
-            log("info", f"Attempt {n} — searching with original query (top {n_results} chunks)", n_results, None)
         else:
             idx       = min(attempt - 1, len(QUERY_REFINEMENTS) - 1)
             query     = QUERY_REFINEMENTS[idx](question)
             n_results = 5 + attempt * 2
-            short     = query[:65] + "…" if len(query) > 65 else query
-            log("retry", f"Attempt {n} — healing: refined query → \"{short}\"", n_results, None)
 
-        chunks, sims = retrieve(store, query, n_results)
+        short_q = (query[:60] + "…") if len(query) > 60 else query
+
+        log("info", f"Attempt {n} — using {strat} retrieval ({n_results} chunks)",
+            n_results=n_results, strategy=strat, query=short_q)
+
+        chunks, sims = rfn(store, query, n_results)
 
         if not chunks:
-            log("error", f"Attempt {n} — no chunks retrieved", 0, 0.0)
+            log("error", f"Attempt {n} — no chunks retrieved",
+                n_results=0, score=0.0, strategy=strat, query=short_q)
             if is_last:
                 break
             continue
 
-        ok_rel, avg_sim = relevance_ok(sims)
-        final_score = avg_sim
+        ok_rel, avg_sim    = relevance_ok(sims)
+        alignment, overlap = compute_scores(store, query, chunks)
+        final_score        = avg_sim
 
         if ok_rel:
-            log("success", f"Attempt {n} — relevance check passed ✓", n_results, avg_sim)
+            log("success", f"Attempt {n} — relevance check passed ✓",
+                n_results=n_results, score=avg_sim,
+                strategy=strat, query=short_q,
+                alignment=alignment, overlap=overlap)
         else:
-            log("warning", f"Attempt {n} — low confidence detected (score below threshold)", n_results, avg_sim)
+            log("warning", f"Attempt {n} — low relevance score",
+                n_results=n_results, score=avg_sim,
+                strategy=strat, query=short_q,
+                alignment=alignment, overlap=overlap)
 
         if not ok_rel and not is_last:
-            log("retry", f"Attempt {n} — applying healing, refining query…", n_results, avg_sim)
+            next_strat = STRATEGY_NAMES[attempt + 1]
+            log("retry", f"Attempt {n} — switching to {next_strat} strategy…",
+                n_results=n_results, score=avg_sim, strategy=strat, query=short_q)
             continue
 
-        log("info", f"Attempt {n} — generating answer with Gemini {GEMINI_MODEL}…", n_results, avg_sim)
-        answer  = ask_gemini(gem, question, chunks)
-        sources = chunks
-        final_attempt = n
+        log("info", f"Attempt {n} — generating answer with Gemini…",
+            n_results=n_results, score=avg_sim, strategy=strat, query=short_q)
+
+        answer         = ask_gemini(gem, question, chunks)
+        sources        = chunks
+        final_attempt  = n
+        final_strategy = strat
+        final_align    = alignment
+        final_overlap  = overlap
 
         ok_conf = confidence_ok(answer)
 
         if ok_conf:
-            log("success", f"Attempt {n} — answer generated, confidence check passed ✓", n_results, avg_sim)
+            log("success", f"Attempt {n} — confidence check passed ✓",
+                n_results=n_results, score=avg_sim,
+                strategy=strat, query=short_q,
+                alignment=alignment, overlap=overlap)
         else:
-            log("warning", f"Attempt {n} — answer seems uncertain or vague", n_results, avg_sim)
+            log("warning", f"Attempt {n} — answer seems uncertain or vague",
+                n_results=n_results, score=avg_sim,
+                strategy=strat, query=short_q,
+                alignment=alignment, overlap=overlap)
 
         if ok_conf or is_last:
             if is_last and not ok_conf:
-                log("error", "Max attempts reached — returning best available answer", n_results, avg_sim)
-            return answer, sources, final_score, final_attempt
+                log("error", "Max attempts reached — returning best available answer",
+                    n_results=n_results, score=avg_sim, strategy=strat, query=short_q)
+            return answer, sources, final_score, final_attempt, final_strategy, final_align, final_overlap
 
-        log("retry", f"Attempt {n} — vague answer detected, applying healing…", n_results, avg_sim)
+        next_strat = STRATEGY_NAMES[min(attempt + 1, MAX_ATTEMPTS - 1)]
+        log("retry", f"Attempt {n} — vague answer, switching to {next_strat}…",
+            n_results=n_results, score=avg_sim, strategy=strat, query=short_q)
 
-    return answer or "Unable to generate a satisfactory answer.", sources, final_score, final_attempt
+    return (
+        answer or "Unable to generate a satisfactory answer.",
+        sources, final_score, final_attempt, final_strategy, final_align, final_overlap,
+    )
 
 
-def make_log(entries: list) -> callable:
-    def _log(level: str, message: str, n_results: int = 0, score=None):
-        entries.append((level, message, n_results, score))
-    return _log
-
-
-# ── HTML renderers ────────────────────────────────────────────────────────────
+# ── HTML helpers ──────────────────────────────────────────────────────────────
 
 def _esc(s: str) -> str:
     return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
+
+def _score_color(score: float) -> tuple[str, str]:
+    if score > 0.3:
+        return "#00D4AA", "HIGH"
+    elif score >= 0.1:
+        return "#FFD93D", "MEDIUM"
+    return "#FF6B6B", "LOW"
+
+
+def _mini_bar(label: str, value: float, color: str) -> str:
+    pct = min(int(value * 300), 100)
+    return f"""
+<div style="display:flex;align-items:center;gap:6px;margin-top:4px;">
+  <span style="color:#5A5A72;font-size:0.6rem;width:72px;flex-shrink:0;">{label}</span>
+  <div style="flex:1;background:#0D0D15;border-radius:2px;height:4px;">
+    <div style="background:{color};width:{pct}%;height:100%;border-radius:2px;"></div>
+  </div>
+  <span style="color:{color};font-size:0.6rem;width:34px;text-align:right;">{value:.3f}</span>
+</div>"""
+
+
+# ── HTML renderers ────────────────────────────────────────────────────────────
 
 def render_header() -> str:
     return """
@@ -343,7 +473,7 @@ def render_header() -> str:
     <span style="width:6px;height:6px;background:#00D4AA;
                  border-radius:50%;display:inline-block;flex-shrink:0;"></span>
     <span style="color:#8B84FF;font-size:0.76rem;font-weight:500;">
-      Powered by Gemini AI
+      Powered by Gemini AI · Adaptive Retrieval
     </span>
   </span>
 </div>
@@ -351,16 +481,14 @@ def render_header() -> str:
 
 
 def render_confidence_bar(score: float) -> str:
+    color, lbl = _score_color(score)
+    label = f"{lbl} CONFIDENCE"
     if score > 0.3:
-        color, label = "#00D4AA", "HIGH CONFIDENCE"
         bg, bd = "rgba(0,212,170,0.12)", "rgba(0,212,170,0.35)"
     elif score >= 0.1:
-        color, label = "#FFD93D", "MEDIUM CONFIDENCE"
         bg, bd = "rgba(255,217,61,0.12)", "rgba(255,217,61,0.35)"
     else:
-        color, label = "#FF6B6B", "LOW CONFIDENCE"
         bg, bd = "rgba(255,107,107,0.12)", "rgba(255,107,107,0.35)"
-
     pct = min(int(score * 300), 100)
     disclaimer = (
         '<p style="color:#FF6B6B;font-size:0.73rem;margin:5px 0 0 0;">'
@@ -383,39 +511,18 @@ def render_confidence_bar(score: float) -> str:
 """
 
 
-def render_healing_badge(attempts: int) -> str:
+def render_healing_badge(attempts: int, strategy: str = "") -> str:
     if attempts == 1:
         return (
             '<span style="background:rgba(0,212,170,0.1);border:1px solid rgba(0,212,170,0.28);'
             'color:#00D4AA;font-size:0.68rem;padding:2px 9px;border-radius:10px;">✓ Direct Answer</span>'
         )
+    strat_bit = f" · {strategy}" if strategy else ""
     return (
         f'<span style="background:rgba(255,140,66,0.1);border:1px solid rgba(255,140,66,0.28);'
-        f'color:#FF8C42;font-size:0.68rem;padding:2px 9px;border-radius:10px;">⚡ Healed after {attempts} attempts</span>'
+        f'color:#FF8C42;font-size:0.68rem;padding:2px 9px;border-radius:10px;">'
+        f'⚡ Healed · {attempts} attempts{strat_bit}</span>'
     )
-
-
-def render_sources(sources: list[str]) -> str:
-    if not sources:
-        return ""
-    items = ""
-    for i, chunk in enumerate(sources[:2], 1):
-        preview = _esc(chunk[:220] + ("…" if len(chunk) > 220 else ""))
-        items += f"""
-<div style="background:#0A0A0F;border:1px solid #1E1E2E;border-radius:7px;
-            padding:9px 11px;margin-bottom:6px;">
-  <span style="color:#6C63FF;font-size:0.67rem;font-weight:600;
-               letter-spacing:0.05em;">CHUNK {i}</span>
-  <p style="color:#6B6B8A;font-size:0.77rem;margin:4px 0 0 0;line-height:1.55;">{preview}</p>
-</div>
-"""
-    return f"""
-<div style="margin-top:10px;">
-  <p style="color:#4A4A62;font-size:0.68rem;font-weight:600;
-            letter-spacing:0.07em;margin:0 0 6px 0;">SOURCES USED</p>
-  {items}
-</div>
-"""
 
 
 def render_user_bubble(content: str) -> str:
@@ -430,14 +537,85 @@ def render_user_bubble(content: str) -> str:
 """
 
 
-def render_ai_bubble(content: str, confidence: float, sources: list[str], attempts: int) -> str:
+def render_ai_bubble(
+    content: str,
+    confidence: float,
+    sources: list[str],
+    attempts: int,
+    strategy: str = "",
+    alignment: float = 0.0,
+    overlap: float = 0.0,
+) -> str:
     safe  = _esc(content).replace("\n", "<br>")
     conf  = render_confidence_bar(confidence)
-    srcs  = render_sources(sources)
-    badge = render_healing_badge(attempts)
+    badge = render_healing_badge(attempts, strategy)
+
+    # Chunk number tags
+    chunk_tags = ""
+    if sources:
+        tags = "".join(
+            f'<span style="background:rgba(108,99,255,0.1);border:1px solid rgba(108,99,255,0.2);'
+            f'color:#8B84FF;font-size:0.62rem;padding:1px 7px;border-radius:6px;">#{i}</span>'
+            for i in range(1, min(len(sources) + 1, 9))
+        )
+        chunk_tags = (
+            f'<div style="margin-top:8px;display:flex;flex-wrap:wrap;gap:4px;">'
+            f'<span style="color:#4A4A62;font-size:0.62rem;align-self:center;">Chunks used:</span>'
+            f'{tags}</div>'
+        )
+
+    # Expandable sources section
+    src_items = ""
+    for i, chunk in enumerate(sources[:6], 1):
+        preview = _esc(chunk[:200] + ("…" if len(chunk) > 200 else ""))
+        src_items += f"""
+<div style="background:#0A0A0F;border:1px solid #1E1E2E;border-radius:7px;
+            padding:8px 11px;margin-bottom:5px;">
+  <span style="color:#6C63FF;font-size:0.65rem;font-weight:600;letter-spacing:0.05em;">CHUNK {i}</span>
+  <p style="color:#6B6B8A;font-size:0.74rem;margin:4px 0 0 0;line-height:1.5;">{preview}</p>
+</div>"""
+
+    sources_section = f"""
+<details style="margin-top:10px;">
+  <summary style="cursor:pointer;color:#4A4A62;font-size:0.68rem;font-weight:600;
+                  letter-spacing:0.07em;padding:4px 0;list-style:none;
+                  display:flex;align-items:center;gap:5px;">
+    <span style="font-size:0.55rem;">▶</span> SOURCES ({len(sources)} chunks)
+  </summary>
+  <div style="margin-top:7px;">{src_items}</div>
+</details>""" if sources else ""
+
+    # Confidence metrics panel
+    metrics = ""
+    if alignment > 0 or overlap > 0:
+        a_color, _ = _score_color(alignment)
+        o_color, _ = _score_color(overlap)
+        a_pct = min(int(alignment * 300), 100)
+        o_pct = min(int(overlap * 100), 100)
+        metrics = f"""
+<div style="margin-top:10px;padding:8px 10px;background:#0A0A0F;
+            border:1px solid #1E1E2E;border-radius:7px;">
+  <p style="color:#4A4A62;font-size:0.6rem;font-weight:600;
+            letter-spacing:0.08em;margin:0 0 6px 0;">CONFIDENCE METRICS</p>
+  <div style="display:flex;align-items:center;gap:8px;margin-bottom:5px;">
+    <span style="color:#6B6B8A;font-size:0.62rem;width:80px;flex-shrink:0;">Alignment</span>
+    <div style="flex:1;background:#1A1A28;border-radius:3px;height:4px;">
+      <div style="background:{a_color};width:{a_pct}%;height:100%;border-radius:3px;"></div>
+    </div>
+    <span style="color:{a_color};font-size:0.62rem;width:36px;text-align:right;">{alignment:.3f}</span>
+  </div>
+  <div style="display:flex;align-items:center;gap:8px;">
+    <span style="color:#6B6B8A;font-size:0.62rem;width:80px;flex-shrink:0;">Chunk Overlap</span>
+    <div style="flex:1;background:#1A1A28;border-radius:3px;height:4px;">
+      <div style="background:{o_color};width:{o_pct}%;height:100%;border-radius:3px;"></div>
+    </div>
+    <span style="color:{o_color};font-size:0.62rem;width:36px;text-align:right;">{overlap:.3f}</span>
+  </div>
+</div>"""
+
     return f"""
 <div class="msg-bubble" style="display:flex;justify-content:flex-start;margin:10px 0;">
-  <div style="max-width:88%;background:#111118;border:1px solid #1E1E2E;
+  <div style="max-width:90%;background:#111118;border:1px solid #1E1E2E;
               border-radius:16px 16px 16px 4px;padding:13px 15px;">
     <div style="display:flex;align-items:center;gap:8px;margin-bottom:9px;">
       <div style="width:22px;height:22px;
@@ -448,8 +626,10 @@ def render_ai_bubble(content: str, confidence: float, sources: list[str], attemp
       <div style="margin-left:auto;">{badge}</div>
     </div>
     <p style="color:#E8E8F0;margin:0;font-size:0.88rem;line-height:1.6;">{safe}</p>
+    {chunk_tags}
     {conf}
-    {srcs}
+    {metrics}
+    {sources_section}
   </div>
 </div>
 """
@@ -467,26 +647,83 @@ def render_timeline(entries: list) -> str:
     }
     html = '<div style="padding:4px 0;">'
     for i, entry in enumerate(entries):
-        level, msg = entry[0], entry[1]
-        score = entry[3] if len(entry) > 3 else None
-        color, bg, bd, icon = cfg.get(level, ("#E8E8F0", "rgba(232,232,240,0.08)", "rgba(232,232,240,0.18)", "•"))
-        delay   = i * 0.07
-        s_badge = (
-            f'<span style="margin-left:7px;background:{bg};border:1px solid {bd};'
-            f'color:{color};font-size:0.63rem;padding:1px 7px;border-radius:8px;">{score:.3f}</span>'
-            if score is not None and score > 0 else ""
+        level     = entry["level"]
+        msg       = entry["message"]
+        score     = entry.get("score")
+        strategy  = entry.get("strategy")
+        query     = entry.get("query")
+        alignment = entry.get("alignment")
+        overlap   = entry.get("overlap")
+
+        color, bg, bd, icon = cfg.get(
+            level, ("#E8E8F0", "rgba(232,232,240,0.08)", "rgba(232,232,240,0.18)", "•")
         )
+        delay = i * 0.07
+
+        # Strategy badge
+        strat_html = ""
+        if strategy:
+            si = STRATEGY_NAMES.index(strategy) if strategy in STRATEGY_NAMES else 0
+            sc = STRATEGY_COLORS[si]
+            strat_html = (
+                f'<span style="background:rgba(255,255,255,0.04);'
+                f'border:1px solid {sc}55;color:{sc};'
+                f'font-size:0.59rem;padding:1px 6px;border-radius:5px;'
+                f'margin-left:6px;white-space:nowrap;">{strategy}</span>'
+            )
+
+        # Score badge
+        s_badge = ""
+        if score is not None and score > 0:
+            sc_color, sc_lbl = _score_color(score)
+            s_badge = (
+                f'<span style="background:{bg};border:1px solid {bd};'
+                f'color:{color};font-size:0.59rem;padding:1px 6px;'
+                f'border-radius:5px;margin-left:4px;">{score:.3f} · {sc_lbl}</span>'
+            )
+
+        # Query snippet
+        query_html = ""
+        if query:
+            q_safe = _esc(query)
+            query_html = (
+                f'<div style="margin-top:4px;color:#52526A;font-size:0.66rem;'
+                f'font-style:italic;padding-left:1px;">"{q_safe}"</div>'
+            )
+
+        # Progress bars for alignment + overlap
+        bars_html = ""
+        if alignment is not None and overlap is not None:
+            al_color, _ = _score_color(alignment)
+            ov_color, _ = _score_color(overlap)
+            bars_html = (
+                f'<div style="margin-top:6px;padding:6px 8px;'
+                f'background:#0A0A0F;border-radius:5px;border:1px solid #1A1A28;">'
+                + _mini_bar("Alignment", alignment, al_color)
+                + _mini_bar("Chunk Overlap", overlap, ov_color)
+                + "</div>"
+            )
+
         connector = (
-            "" if i == len(entries) - 1
-            else '<div style="width:2px;background:#1E1E2E;height:14px;margin:2px 0 2px 13px;"></div>'
+            ""
+            if i == len(entries) - 1
+            else '<div style="width:2px;background:#1E1E2E;height:14px;margin:2px 0 2px 12px;"></div>'
         )
+
         html += f"""
 <div class="tl-step" style="animation-delay:{delay}s;">
-  <div style="display:flex;align-items:center;gap:9px;">
+  <div style="display:flex;align-items:flex-start;gap:9px;">
     <div style="width:26px;height:26px;background:{bg};border:1px solid {bd};
                 border-radius:50%;display:flex;align-items:center;justify-content:center;
-                font-size:11px;color:{color};flex-shrink:0;">{icon}</div>
-    <span style="color:#D0D0E0;font-size:0.78rem;line-height:1.4;">{_esc(msg)}{s_badge}</span>
+                font-size:11px;color:{color};flex-shrink:0;margin-top:1px;">{icon}</div>
+    <div style="flex:1;min-width:0;">
+      <div style="display:flex;align-items:center;flex-wrap:wrap;gap:2px;">
+        <span style="color:#D0D0E0;font-size:0.78rem;line-height:1.4;">{_esc(msg)}</span>
+        {s_badge}{strat_html}
+      </div>
+      {query_html}
+      {bars_html}
+    </div>
   </div>
   {connector}
 </div>
@@ -495,9 +732,75 @@ def render_timeline(entries: list) -> str:
     return html
 
 
+def render_verdict_card(
+    attempts: int, strategy: str, confidence: float,
+    alignment: float, overlap: float,
+) -> str:
+    conf_color, conf_lbl = _score_color(confidence)
+    si          = STRATEGY_NAMES.index(strategy) if strategy in STRATEGY_NAMES else 0
+    strat_color = STRATEGY_COLORS[si]
+    out_color   = "#00D4AA" if attempts == 1 else "#FF8C42"
+    out_text    = "Direct Answer" if attempts == 1 else f"Healed · {attempts} attempts"
+    al_color, _ = _score_color(alignment)
+
+    def stat_cell(label, value, color):
+        return f"""
+<div style="background:#0D0D15;border:1px solid #1E1E2E;border-radius:8px;
+            padding:8px 10px;text-align:center;">
+  <p style="color:#4A4A62;font-size:0.57rem;font-weight:600;
+            letter-spacing:0.06em;margin:0 0 4px 0;">{label}</p>
+  <p style="color:{color};font-size:0.78rem;font-weight:700;margin:0;">{value}</p>
+</div>"""
+
+    cells = (
+        stat_cell("OUTCOME",    out_text,                    out_color)
+        + stat_cell("STRATEGY",   strategy,                    strat_color)
+        + stat_cell("CONFIDENCE", f"{conf_lbl} ({confidence:.3f})", conf_color)
+        + stat_cell("ALIGNMENT",  f"{alignment:.3f}",           al_color)
+    )
+    return f"""
+<div style="margin-top:16px;
+            background:linear-gradient(135deg,rgba(108,99,255,0.06),rgba(0,212,170,0.04));
+            border:1px solid rgba(108,99,255,0.22);border-radius:12px;padding:14px 16px;">
+  <p style="color:#4A4A62;font-size:0.63rem;font-weight:600;
+            letter-spacing:0.1em;margin:0 0 11px 0;">FINAL VERDICT</p>
+  <div style="display:grid;grid-template-columns:repeat(4,1fr);gap:7px;">
+    {cells}
+  </div>
+</div>
+"""
+
+
 def render_doc_card(ds: dict) -> str:
-    name = ds["name"]
+    name  = ds["name"]
     short = name[:30] + "…" if len(name) > 30 else name
+    cov   = ds.get("coverage", 100)
+    cov_pct = min(int(cov), 100)
+
+    # Chunk distribution chart
+    buckets  = ds.get("buckets", [])
+    max_cnt  = max((c for _, c in buckets), default=1) or 1
+    chart_rows = ""
+    for label, count in buckets:
+        bar_pct = round(count / max_cnt * 100, 1)
+        chart_rows += f"""
+<div style="display:flex;align-items:center;gap:8px;margin-bottom:5px;">
+  <span style="color:#6B6B8A;font-size:0.59rem;width:52px;flex-shrink:0;text-align:right;">{label}</span>
+  <div style="flex:1;background:#0A0A0F;border-radius:3px;height:7px;">
+    <div style="background:linear-gradient(90deg,#6C63FF,#8B84FF);
+                width:{bar_pct}%;height:100%;border-radius:3px;"></div>
+  </div>
+  <span style="color:#4A4A62;font-size:0.59rem;width:18px;">{count}</span>
+</div>"""
+
+    chart_html = f"""
+<div style="background:#0D0D15;border:1px solid #1E1E2E;border-radius:8px;
+            padding:10px 12px;margin-top:7px;">
+  <p style="color:#4A4A62;font-size:0.59rem;font-weight:600;
+            letter-spacing:0.07em;margin:0 0 8px 0;">CHUNK SIZE DISTRIBUTION (chars)</p>
+  {chart_rows}
+</div>""" if chart_rows else ""
+
     return f"""
 <div style="background:#0D0D15;border:1px solid #1E1E2E;border-radius:10px;
             padding:12px 14px;margin:10px 0 8px 0;">
@@ -516,7 +819,7 @@ def render_doc_card(ds: dict) -> str:
     </span>
   </div>
 </div>
-<div style="display:grid;grid-template-columns:1fr 1fr;gap:7px;margin-bottom:8px;">
+<div style="display:grid;grid-template-columns:1fr 1fr;gap:7px;margin-bottom:7px;">
   <div style="background:#0D0D15;border:1px solid #1E1E2E;border-radius:8px;padding:10px 12px;">
     <p style="color:#4A4A62;font-size:0.62rem;font-weight:600;
               letter-spacing:0.07em;margin:0 0 3px 0;">TOTAL CHUNKS</p>
@@ -529,40 +832,43 @@ def render_doc_card(ds: dict) -> str:
       {ds["avg_chunk_size"]}<span style="font-size:0.68rem;color:#4A4A62;"> chars</span>
     </p>
   </div>
-  <div style="background:#0D0D15;border:1px solid #1E1E2E;border-radius:8px;
-              padding:10px 12px;grid-column:span 2;">
+  <div style="background:#0D0D15;border:1px solid #1E1E2E;border-radius:8px;padding:10px 12px;">
     <p style="color:#4A4A62;font-size:0.62rem;font-weight:600;
               letter-spacing:0.07em;margin:0 0 3px 0;">PROCESSING TIME</p>
-    <p style="color:#E8E8F0;font-size:1rem;font-weight:600;margin:0;">
-      {ds["processing_time"]}s
-    </p>
+    <p style="color:#E8E8F0;font-size:1rem;font-weight:600;margin:0;">{ds["processing_time"]}s</p>
+  </div>
+  <div style="background:#0D0D15;border:1px solid #1E1E2E;border-radius:8px;padding:10px 12px;">
+    <p style="color:#4A4A62;font-size:0.62rem;font-weight:600;
+              letter-spacing:0.07em;margin:0 0 3px 0;">COVERAGE</p>
+    <p style="color:#FFD93D;font-size:1.1rem;font-weight:700;margin:0 0 5px 0;">{cov}%</p>
+    <div style="background:#1A1A28;border-radius:3px;height:3px;">
+      <div style="background:#FFD93D;width:{cov_pct}%;height:100%;border-radius:3px;"></div>
+    </div>
   </div>
 </div>
+{chart_html}
 """
 
 
 def render_how_it_works() -> str:
     steps = [
-        ("#6C63FF", "rgba(108,99,255,0.18)", "rgba(108,99,255,0.35)",
-         "1", "Upload PDF", "Chunked and indexed with TF-IDF"),
-        ("#6C63FF", "rgba(108,99,255,0.18)", "rgba(108,99,255,0.35)",
-         "2", "Ask questions", "Relevant chunks retrieved and sent to Gemini"),
-        ("#6C63FF", "rgba(108,99,255,0.18)", "rgba(108,99,255,0.35)",
-         "3", "System auto-heals", "Low confidence triggers automatic query refinement"),
+        ("1", "Upload PDF",       "Chunked and indexed with TF-IDF + BM25"),
+        ("2", "Ask questions",    "Adaptive retrieval: TF-IDF → BM25 → Keyword"),
+        ("3", "System auto-heals","Low confidence triggers strategy switching"),
     ]
     items = ""
-    for color, bg, bd, num, title, desc in steps:
+    for num, title, desc in steps:
         items += f"""
 <div style="display:flex;align-items:flex-start;gap:10px;">
-  <div style="width:23px;height:23px;background:{bg};border:1px solid {bd};
-              border-radius:50%;display:flex;align-items:center;justify-content:center;
-              color:{color};font-size:0.68rem;font-weight:700;flex-shrink:0;">{num}</div>
+  <div style="width:23px;height:23px;background:rgba(108,99,255,0.18);
+              border:1px solid rgba(108,99,255,0.35);border-radius:50%;
+              display:flex;align-items:center;justify-content:center;
+              color:#6C63FF;font-size:0.68rem;font-weight:700;flex-shrink:0;">{num}</div>
   <div>
     <p style="color:#E8E8F0;font-size:0.82rem;font-weight:500;margin:0;">{title}</p>
     <p style="color:#6B6B8A;font-size:0.73rem;margin:2px 0 0 0;">{desc}</p>
   </div>
-</div>
-"""
+</div>"""
     return f'<div style="display:flex;flex-direction:column;gap:12px;">{items}</div>'
 
 
@@ -600,25 +906,23 @@ def main():
     )
     st.markdown("""
 <style>
-.stApp {
-    background-color: #0A0A0F;
-}
-section[data-testid="stSidebar"] {
-    background-color: #111118;
-}
+.stApp { background-color: #0A0A0F; }
+section[data-testid="stSidebar"] { background-color: #111118; }
 </style>
 """, unsafe_allow_html=True)
     st.markdown(DARK_CSS, unsafe_allow_html=True)
 
-    for k, v in dict(collection=None, doc_stats=None, messages=[], last_log=[]).items():
+    defaults = dict(collection=None, doc_stats=None, messages=[], last_log=[], last_verdict=None)
+    for k, v in defaults.items():
         st.session_state.setdefault(k, v)
 
     gem = get_gemini_client()
 
     st.markdown("""
-<div style='text-align: center; padding: 20px 0 10px 0;'>
-    <h1 style='color: #E8E8F0; font-size: 2.5rem; font-weight: 700;
-    margin-bottom: 0;'>🧠 Rishi's Self-Healing RAG</h1>
+<div style='text-align:center;padding:20px 0 10px 0;'>
+  <h1 style='color:#E8E8F0;font-size:2.5rem;font-weight:700;margin-bottom:0;'>
+    🧠 Rishi's Self-Healing RAG
+  </h1>
 </div>
 """, unsafe_allow_html=True)
     st.markdown(render_header(), unsafe_allow_html=True)
@@ -647,15 +951,31 @@ section[data-testid="stSidebar"] {
                     with st.spinner("Building index…"):
                         chunks = chunk_text(raw)
                         st.session_state.collection = build_vector_store(chunks)
+
+                    chunk_sizes = [len(c) for c in chunks]
+                    buckets_raw = [
+                        sum(1 for s in chunk_sizes if s < 100),
+                        sum(1 for s in chunk_sizes if 100 <= s < 200),
+                        sum(1 for s in chunk_sizes if 200 <= s < 300),
+                        sum(1 for s in chunk_sizes if 300 <= s < 400),
+                        sum(1 for s in chunk_sizes if s >= 400),
+                    ]
+                    bucket_labels = ["<100", "100–200", "200–300", "300–400", "400+"]
+                    total_chars   = sum(chunk_sizes)
+                    coverage      = min(100, round(total_chars / len(raw) * 100, 1)) if raw else 100
+
                     st.session_state.doc_stats = {
                         "name": uploaded.name,
                         "pages": pages,
                         "chunks": len(chunks),
-                        "avg_chunk_size": int(np.mean([len(c) for c in chunks])),
+                        "avg_chunk_size": int(np.mean(chunk_sizes)) if chunk_sizes else 0,
                         "processing_time": round(time.time() - t0, 2),
+                        "coverage": coverage,
+                        "buckets": list(zip(bucket_labels, buckets_raw)),
                     }
-                    st.session_state.messages = []
-                    st.session_state.last_log = []
+                    st.session_state.messages   = []
+                    st.session_state.last_log   = []
+                    st.session_state.last_verdict = None
 
         if st.session_state.doc_stats:
             st.markdown(render_doc_card(st.session_state.doc_stats), unsafe_allow_html=True)
@@ -681,8 +1001,9 @@ section[data-testid="stSidebar"] {
         with hdr_r:
             if st.session_state.messages:
                 if st.button("Clear", key="clear_conv", type="secondary"):
-                    st.session_state.messages = []
-                    st.session_state.last_log = []
+                    st.session_state.messages     = []
+                    st.session_state.last_log     = []
+                    st.session_state.last_verdict = None
                     st.rerun()
 
         # Build chat HTML
@@ -699,8 +1020,11 @@ section[data-testid="stSidebar"] {
                     parts.append(render_ai_bubble(
                         msg["content"],
                         msg.get("confidence", 0.0),
-                        msg.get("sources", [])[:2],
+                        msg.get("sources", []),
                         msg.get("attempts", 1),
+                        msg.get("strategy", "TF-IDF"),
+                        msg.get("alignment", 0.0),
+                        msg.get("overlap", 0.0),
                     ))
             chat_inner = "".join(parts)
 
@@ -745,15 +1069,26 @@ section[data-testid="stSidebar"] {
             log_entries: list = []
             with st.spinner("Running self-healing pipeline…"):
                 try:
-                    answer, sources, confidence, attempts = run_pipeline(
+                    answer, sources, confidence, attempts, strategy, alignment, overlap = run_pipeline(
                         st.session_state.collection,
                         gem,
                         question_to_process,
                         make_log(log_entries),
                     )
                 except Exception as exc:
-                    answer, sources, confidence, attempts = f"Error: {exc}", [], 0.0, 1
-                    log_entries.append(("error", f"Exception: {exc}", 0, None))
+                    answer     = f"Error: {exc}"
+                    sources    = []
+                    confidence = 0.0
+                    attempts   = 1
+                    strategy   = "TF-IDF"
+                    alignment  = 0.0
+                    overlap    = 0.0
+                    log_entries.append({
+                        "level": "error", "message": f"Exception: {exc}",
+                        "n_results": 0, "score": None,
+                        "strategy": None, "query": None,
+                        "alignment": None, "overlap": None,
+                    })
 
             st.session_state.messages.extend([
                 {"role": "user", "content": question_to_process},
@@ -763,9 +1098,16 @@ section[data-testid="stSidebar"] {
                     "sources": sources,
                     "confidence": confidence,
                     "attempts": attempts,
+                    "strategy": strategy,
+                    "alignment": alignment,
+                    "overlap": overlap,
                 },
             ])
-            st.session_state.last_log = log_entries
+            st.session_state.last_log     = log_entries
+            st.session_state.last_verdict = {
+                "attempts": attempts, "strategy": strategy,
+                "confidence": confidence, "alignment": alignment, "overlap": overlap,
+            }
             st.rerun()
 
         # Healing log timeline — below conversation
@@ -777,6 +1119,16 @@ section[data-testid="stSidebar"] {
                 unsafe_allow_html=True,
             )
             st.markdown(render_timeline(st.session_state.last_log), unsafe_allow_html=True)
+
+            if st.session_state.last_verdict:
+                v = st.session_state.last_verdict
+                st.markdown(
+                    render_verdict_card(
+                        v["attempts"], v["strategy"], v["confidence"],
+                        v["alignment"], v["overlap"],
+                    ),
+                    unsafe_allow_html=True,
+                )
 
 
 if __name__ == "__main__":
